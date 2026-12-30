@@ -27,9 +27,9 @@ Deno.serve(async (req) => {
     if (!tok.refresh_token) return back("no-refresh-token");
     const info = await fetch("https://openidconnect.googleapis.com/v1/userinfo", { headers: { Authorization: `Bearer ${tok.access_token}` } }).then(r => r.json());
     await admin.from("google_accounts").upsert({ user_id: st.user_id, board: st.board, email: info.email, refresh_token: tok.refresh_token, updated_at: new Date().toISOString() });
-    // Push this area's existing tasks across now.
+    // Push this area's own Orbit tasks across now. Cards that came from Google are already there; sending them made copies.
     const { data: rows } = await admin.from("cards").select("id, doc").eq("user_id", st.user_id);
-    const ids = (rows || []).filter(r => r.doc?.board === st.board).map(r => r.id);
+    const ids = (rows || []).filter(r => r.doc?.board === st.board && !["gcal", "gtask"].includes(r.doc?.src)).map(r => r.id);
     await fetch(`${SB_URL}/functions/v1/google-sync`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids }) }).catch(() => {});
     return back("connected");
   }

@@ -41,6 +41,18 @@ const nextDay = (d: string) => { const x = new Date(d + "T00:00:00Z"); x.setUTCD
 const eventId = (kind: string, id: string) => [...new TextEncoder().encode("orbit" + kind + id)].map(b => b.toString(16).padStart(2, "0")).join("");
 const plusHour = (t: string) => { const [h, m] = t.split(":").map(Number); const e = Math.min(h * 60 + m + 60, 23 * 60 + 59); return `${String(Math.floor(e / 60)).padStart(2, "0")}:${String(e % 60).padStart(2, "0")}`; };
 
+// Cards that came from Google carry the Google id in their own id ("gc-<area>-<id>" / "gt-<area>-<id>").
+const originalId = (kind: string, cardId: string, board: string) => {
+  const p = `${kind === "task" ? "gt" : "gc"}-${board}-`;
+  return (kind === "task" || kind === "event") && cardId.startsWith(p) ? cardId.slice(p.length) : null;
+};
+
+function dueEvent(d: Doc): Want {
+  const title = (d.urgent ? "⚡ " : "") + d.title, desc = [d.note, `From Orbit Ai: ${APP_URL}`].filter(Boolean).join("\n\n");
+  return { body: { status: "confirmed", summary: "Due: " + title, description: desc, start: { date: d.due }, end: { date: nextDay(d.due!) }, transparency: "transparent",
+    reminders: { useDefault: false, overrides: [20160, 10080, 4320, 2880, 1440].map(minutes => ({ method: "email", minutes })) } }, hash: JSON.stringify([title, d.due, desc]) };
+}
+
 function wanted(d: Doc): Record<string, Want> {
   const out: Record<string, Want> = {};
   // Cards that came from Google write back to the same event or task, without Orbit's footer.
@@ -58,6 +70,7 @@ function wanted(d: Doc): Record<string, Want> {
   // (its due date and any timed event still go to the calendar).
   const project = d.kind === "project";
   if (d.src === "gtask") {
+    if (d.due && d.col !== "done") out.due = dueEvent(d);
     if (project) return out;
     const open = d.col !== "done";
     const body: Record<string, unknown> = { title: d.title, notes: d.note || "", status: open ? "needsAction" : "completed" };
@@ -70,11 +83,7 @@ function wanted(d: Doc): Record<string, Want> {
   const open = d.col !== "done";
   const title = (d.urgent ? "⚡ " : "") + d.title;
   const desc = [d.note, `From Orbit Ai: ${APP_URL}`].filter(Boolean).join("\n\n");
-  if (d.due && open) {
-    const body = { status: "confirmed", summary: "Due: " + title, description: desc, start: { date: d.due }, end: { date: nextDay(d.due) }, transparency: "transparent",
-      reminders: { useDefault: false, overrides: [20160, 10080, 4320, 2880, 1440].map(minutes => ({ method: "email", minutes })) } };
-    out.due = { body, hash: JSON.stringify([title, d.due, desc]) };
-  }
+  if (d.due && open) out.due = dueEvent(d);
   if (d.day && d.time && open) {
     const end = d.endTime && d.endTime > d.time ? d.endTime : plusHour(d.time);
     const guests = (d.guests || []).slice().sort();
@@ -99,13 +108,31 @@ async function remove(m: { card_id: string; kind: string; user_id: string; board
   await admin.from("google_sync_map").delete().eq("card_id", m.card_id).eq("kind", m.kind);
 }
 
+// Two quick saves arrive as two calls at once. The first to claim a new Google Task creates it; the other stands down
+// and the first re-reads the card afterwards, so the later edit still goes through and no duplicate appears.
+const CLAIM = "pending:";
+async function claimTask(id: string, userId: string, board: string) {
+  const row = { card_id: id, kind: "task", user_id: userId, board, google_id: CLAIM + Date.now(), hash: null };
+  const { error } = await admin.from("google_sync_map").insert(row);
+  if (!error) return true;
+  const { data: cur } = await admin.from("google_sync_map").select("google_id").eq("card_id", id).eq("kind", "task").maybeSingle();
+  // A claim left behind by a crashed run is taken over after a minute.
+  if (!cur?.google_id?.startsWith(CLAIM) || Date.now() - Number(cur.google_id.slice(CLAIM.length)) < 60000) return false;
+  const { data } = await admin.from("google_sync_map").update({ google_id: row.google_id }).eq("card_id", id).eq("kind", "task").eq("google_id", cur.google_id).select("card_id");
+  return !!data?.length;
+}
+
 async function syncCard(id: string) {
+  for (let i = 0; i < 3; i++) if (!(await syncOnce(id))) return;
+}
+// Returns true when it created a Google Task, so the card is read once more for edits made meanwhile.
+async function syncOnce(id: string): Promise<boolean> {
   const [{ data: row }, { data: maps }] = await Promise.all([
     admin.from("cards").select("user_id, doc").eq("id", id).maybeSingle(),
     admin.from("google_sync_map").select("*").eq("card_id", id),
   ]);
   const existing = new Map((maps || []).map(m => [m.kind, m]));
-  if (!row) { for (const m of existing.values()) await remove(m); return; }
+  if (!row) { for (const m of existing.values()) await remove(m); return false; }
   const doc = row.doc as Doc;
   const want = wanted(doc);
   // A done card keeps its past calendar event; everything else not wanted any more is removed.
@@ -115,18 +142,36 @@ async function syncCard(id: string) {
     if (!keep && !doneEvent) { await remove(m); existing.delete(kind); }
   }
   // Items the pull just wrote already match Google: stop before touching Google at all.
-  if (Object.entries(want).every(([kind, w]) => existing.get(kind)?.hash === w.hash)) return;
+  if (Object.entries(want).every(([kind, w]) => existing.get(kind)?.hash === w.hash)) return false;
   const tok = await accessToken(row.user_id, doc.board);
-  if (!tok) return; // that area has no Google account connected
+  if (!tok) return false; // that area has no Google account connected
+  let created = false;
   for (const [kind, w] of Object.entries(want)) {
     const m = existing.get(kind);
     if (m && m.hash === w.hash) continue;
     let r: Response;
     if (kind === "task") {
-      r = m ? await g(tok, "PATCH", taskUrl(m.google_id), w.body) : await g(tok, "POST", TASKS, w.body);
-      if (m && (r.status === 404 || r.status === 410)) r = await g(tok, "POST", TASKS, w.body);
+      const known = m && !m.google_id.startsWith(CLAIM) ? m.google_id : null;
+      if (!known && !(await claimTask(id, row.user_id, doc.board))) continue;
+      // No link on record (e.g. the area was reconnected): use the task this card came from if it's still there.
+      let gid = known || originalId("task", id, doc.board);
+      if (gid && !known) { const t = await g(tok, "GET", taskUrl(gid)); if (!t.ok || (await t.json()).deleted) gid = null; }
+      r = gid ? await g(tok, "PATCH", taskUrl(gid), w.body) : await g(tok, "POST", TASKS, w.body);
+      if (gid && (r.status === 404 || r.status === 410)) { gid = null; r = await g(tok, "POST", TASKS, w.body); }
+      if (!r.ok) {
+        console.error("google write failed", kind, r.status, await r.text());
+        if (!known) await admin.from("google_sync_map").delete().eq("card_id", id).eq("kind", "task").like("google_id", CLAIM + "%");
+        continue;
+      }
+      const res = await r.json();
+      // Tasks in other lists are stored with their list, and Google's answer only has the plain id.
+      await admin.from("google_sync_map").upsert({ card_id: id, kind, user_id: row.user_id, board: doc.board, google_id: gid || res.id, hash: w.hash });
+      if (!known) created = true;
+      continue;
     } else {
-      const eid = m?.google_id || eventId(kind, id);
+      const original = m ? null : originalId("event", id, doc.board);
+      if (original) w.body = { status: "confirmed", ...w.body };
+      const eid = m?.google_id || original || eventId(kind, id);
       const su = (w.body as { attendees?: unknown[] }).attendees?.length ? "all" : "none";
       r = await g(tok, "PATCH", `${CAL}/${eid}?sendUpdates=${su}`, w.body);
       if (r.status === 404 || r.status === 410) r = await g(tok, "POST", `${CAL}?sendUpdates=${su}`, { id: eid, ...w.body });
@@ -136,6 +181,7 @@ async function syncCard(id: string) {
     const res = await r.json();
     await admin.from("google_sync_map").upsert({ card_id: id, kind, user_id: row.user_id, board: doc.board, google_id: res.id, hash: w.hash });
   }
+  return created;
 }
 
 // ---- Google -> Orbit -------------------------------------------------------------------------
@@ -176,12 +222,28 @@ async function every(q: () => any) {
   }
 }
 
+const CHECKS = 40; // most missing items looked up one by one per area and pull; the rest wait for the next pull
 async function pull(userId: string) {
   const { data: accs } = await admin.from("google_accounts").select("board").eq("user_id", userId);
-  const rows = await every(() => admin.from("cards").select("id, doc").eq("user_id", userId).order("id"));
+  const rows = await every(() => admin.from("cards").select("id, doc, updated_at").eq("user_id", userId).order("id"));
   const maps = await every(() => admin.from("google_sync_map").select("*").eq("user_id", userId).order("card_id").order("kind"));
   const cards = new Map((rows || []).map(r => [r.id, r.doc as Doc]));
   const byGoogle = new Map((maps || []).map(m => [m.board + ":" + m.kind[0] + ":" + m.google_id, m]));
+  const byCard = new Map((maps || []).map(m => [m.card_id + ":" + m.kind, m]));
+  const stamp = new Map((rows || []).map(r => [r.id, r.updated_at]));
+  // This Google item is an old copy: the card now belongs to another area, or is linked to a newer Google item
+  // (moved between areas, or deleted and brought back with Undo). It must not touch the card.
+  const oldCopy = (id: string, kind: string, board: string, googleId: string) => {
+    const doc = cards.get(id), m = byCard.get(id + ":" + kind);
+    return !!doc && (doc.board !== board || (!!m && (m.board !== board || m.google_id !== googleId)));
+  };
+  // Just edited in Orbit and not in Google yet: Orbit's version wins, and gets sent again after this pull.
+  const retry = new Set<string>();
+  const unsent = (id: string, kind: string) => {
+    const doc = cards.get(id), m = byCard.get(id + ":" + kind), w = doc && wanted(doc)[kind];
+    if (!m || !m.hash || !w || m.hash === w.hash || Date.now() - Date.parse(stamp.get(id) || "") > 10 * 60000) return false;
+    retry.add(id); return true;
+  };
   const now = new Date(), from = new Date(now.getTime() - 14 * 864e5).toISOString(), to = new Date(now.getTime() + 183 * 864e5).toISOString();
   let changed = 0;
   // What each account returned, shown in the app so missing items can be traced.
@@ -195,9 +257,13 @@ async function pull(userId: string) {
     cardQ.set(id, { id, user_id: userId, doc, updated_at: new Date().toISOString() });
     dropQ.delete(id); cards.set(id, doc); changed++;
   };
+  // Restores a missing link (after a reconnect) without rewriting the card.
+  const link = (id: string, doc: Doc, kind: string, googleId: string) => { mapQ.set(id + ":" + kind, { card_id: id, kind, user_id: userId, board: doc.board, google_id: googleId, hash: wanted(doc)[kind]?.hash || null }); };
   const save = (id: string, doc: Doc) => { cardQ.set(id, { id, user_id: userId, doc, updated_at: new Date().toISOString() }); cards.set(id, doc); changed++; };
   const unmap = async (id: string, kind: string) => { mapQ.delete(id + ":" + kind); await admin.from("google_sync_map").delete().eq("card_id", id).eq("kind", kind); };
-  const drop = async (id: string) => { dropQ.add(id); cardQ.delete(id); cards.delete(id); changed++; };
+  const drop = async (id: string) => {
+    const due = byCard.get(id + ":due"); if (due) await remove(due); // its deadline reminder goes too
+    dropQ.add(id); cardQ.delete(id); cards.delete(id); changed++; };
 
   // Projects that are still in Google Tasks (made into projects before this rule, or while a save was missed) come out now.
   for (const m of maps || []) {
@@ -213,6 +279,7 @@ async function pull(userId: string) {
     for (const e of events || []) {
       const m = byGoogle.get(board + ":e:" + e.id) || byGoogle.get(board + ":d:" + e.id);
       const gone = e.status === "cancelled";
+      if (m && unsent(m.card_id, m.kind)) continue;
       if (m && !m.card_id.startsWith("gc-")) {
         // One of Orbit's own items, changed or deleted in Google.
         const doc = cards.get(m.card_id); if (!doc) continue;
@@ -229,12 +296,26 @@ async function pull(userId: string) {
       }
       if (e.id.startsWith(ORBIT_PREFIX)) continue;
       const id = `gc-${board}-${e.id}`, doc = cards.get(id);
+      if (oldCopy(id, "event", board, e.id)) continue;
       // Working location ("Office", "Home") is a Google status marker, not something to do.
       if (gone || e.eventType === "workingLocation") { if (doc) await drop(id); continue; }
       if (!e.start) continue;
       const f = fromEvent(e);
       const next: Doc = { ...(doc || { col: "next", order: 0, urgent: false, important: false, due: null, checklist: [], created: new Date().toISOString() }), src: "gcal", board, title: e.summary || "(No title)", note: e.description || "", guests: guestsOf(e), meet: meetOf(e), ...f } as Doc;
       if (!doc || (doc.meet || null) !== next.meet || JSON.stringify(wanted(next).event?.hash) !== JSON.stringify(wanted(doc).event?.hash)) await put(id, next, "event", e.id);
+      else if (!m) link(id, doc, "event", e.id);
+    }
+    // Events on the board that Google no longer lists at all (e.g. a repeating series was changed): ask about each one.
+    // Only when this account still shows some of the area's known events, so a different Google account
+    // connected by mistake can't wipe the board.
+    const evPre = `gc-${board}-`;
+    if (events && events.some((e: any) => byGoogle.has(board + ":e:" + e.id) || byGoogle.has(board + ":d:" + e.id) || cards.has(evPre + e.id))) {
+      const seen = new Set(events.map((e: any) => e.id)), lo = from.slice(0, 10), hi = to.slice(0, 10), pre = evPre;
+      const lost = [...cards].filter(([id, d]) => id.startsWith(pre) && d.board === board && d.day && d.day > lo && d.day < hi && !seen.has(id.slice(pre.length)) && !oldCopy(id, "event", board, id.slice(pre.length)));
+      for (const [id] of lost.slice(0, CHECKS)) {
+        const r = await g(tok, "GET", `${CAL}/${id.slice(pre.length)}`);
+        if (r.status === 404 || r.status === 410 || (r.ok && (await r.json()).status === "cancelled")) await drop(id);
+      }
     }
 
     // Every list (Google Calendar shows them all): every open task however old, plus anything completed or deleted lately.
@@ -252,6 +333,7 @@ async function pull(userId: string) {
     }
     for (const t of tasks) {
       const m = byGoogle.get(board + ":t:" + t.gid);
+      if (m && unsent(m.card_id, "task")) continue;
       const gone = !!t.deleted, done = t.status === "completed", day = t.due ? String(t.due).slice(0, 10) : null;
       if (m && !m.card_id.startsWith("gt-")) {
         const doc = cards.get(m.card_id); if (!doc) continue;
@@ -267,19 +349,48 @@ async function pull(userId: string) {
       // A Google task card that was made a project and back again gets a new Google task, still linked to the same card.
       const id = m?.card_id || `gt-${board}-${t.gid}`, doc = cards.get(id);
       // A project taken out of Google Tasks: its deleted task must not delete the card.
-      if (doc?.kind === "project") continue;
+      if (doc?.kind === "project" || (!m && oldCopy(id, "task", board, t.gid))) continue;
       if (gone || (!doc && (done || !t.title))) { if (gone && doc) await drop(id); continue; }
       const next: Doc = { ...(doc || { col: "inbox", order: -Date.now() / 1e6, urgent: false, important: false, due: null, checklist: [], created: new Date().toISOString() }), src: "gtask", board, title: t.title, note: t.notes || "", day } as Doc;
       if (done && next.col !== "done") { next.prevCol = next.col; next.col = "done"; next.doneAt = new Date().toISOString(); }
       if (!done && next.col === "done") { next.col = next.prevCol && next.prevCol !== "done" ? next.prevCol : "inbox"; delete next.doneAt; }
       if (JSON.stringify(next) !== JSON.stringify(doc)) await put(id, next, "task", t.gid);
+      else if (!m) link(id, doc!, "task", t.gid);
+    }
+    // Open tasks on the board that Google no longer lists (deleted long ago, or moved to another list): ask about each
+    // one, and only when Google says it's gone or completed mark it Done here. Done, not deleted, so nothing is lost.
+    const seen = new Set(tasks.map(t => t.gid)), pre = `gt-${board}-`;
+    // Same safety check: if this account lists none of the area's known tasks, it isn't the account they came from.
+    const sameAccount = tasks.some(t => byGoogle.has(board + ":t:" + t.gid) || cards.has(pre + t.gid));
+    const lost = !sameAccount ? [] : [...cards].filter(([id, d]) => d.board === board && d.col !== "done" && d.kind !== "project" && (id.startsWith(pre) || byCard.has(id + ":task"))).map(([id]) => {
+      const m = byCard.get(id + ":task"); return { id, gid: m ? (m.board === board ? m.google_id : null) : id.startsWith(pre) ? id.slice(pre.length) : null };
+    }).filter(x => x.gid && !x.gid.startsWith(CLAIM) && !seen.has(x.gid) && !mapQ.has(x.id + ":task"));
+    for (const { id, gid } of lost.slice(0, CHECKS)) {
+      if (unsent(id, "task")) continue;
+      const r = await g(tok, "GET", taskUrl(gid!));
+      const t = r.ok ? await r.json() : null;
+      if (!(r.status === 404 || r.status === 410 || t?.deleted || t?.status === "completed")) continue;
+      const doc = cards.get(id)!;
+      await put(id, { ...doc, prevCol: doc.col, col: "done", doneAt: new Date().toISOString() }, "task", gid!);
+    }
+  }
+  // Anything edited in Orbit while Google was being read keeps the Orbit edit; the next pull looks at it again.
+  const touched = [...cardQ.keys(), ...dropQ].filter(id => stamp.has(id));
+  for (let i = 0; i < touched.length; i += 200) {
+    const { data, error } = await admin.from("cards").select("id, updated_at").in("id", touched.slice(i, i + 200));
+    if (error) throw error;
+    const live = new Map((data || []).map((r: any) => [r.id, r.updated_at]));
+    for (const id of touched.slice(i, i + 200)) if (live.get(id) !== stamp.get(id)) {
+      if (cardQ.delete(id)) changed--; if (dropQ.delete(id)) changed--;
+      for (const k of ["task", "event", "due"]) mapQ.delete(id + ":" + k);
     }
   }
   const chunks = <T,>(a: T[]) => Array.from({ length: Math.ceil(a.length / 500) }, (_, i) => a.slice(i * 500, i * 500 + 500));
   for (const c of chunks([...mapQ.values()])) { const { error } = await admin.from("google_sync_map").upsert(c); if (error) throw error; }
   for (const c of chunks([...cardQ.values()])) { const { error } = await admin.from("cards").upsert(c); if (error) throw error; }
   for (const c of chunks([...dropQ])) { await admin.from("google_sync_map").delete().in("card_id", c); await admin.from("cards").delete().in("id", c); }
-  return { changed, report, version: 6 }; // bump with the app's SYNC_VERSION when the pull adds something the app needs
+  for (const id of [...retry].slice(0, 50)) await syncCard(id).catch(e => console.error("retry failed", id, e));
+  return { changed, report, version: 7 }; // bump with the app's SYNC_VERSION when the pull adds something the app needs
 }
 
 Deno.serve(async (req) => {

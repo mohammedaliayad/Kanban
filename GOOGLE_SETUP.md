@@ -11,7 +11,7 @@ Do these steps once, in this order. It takes about 15 minutes. Paste the keys in
 | Task with a **due date** | All-day calendar event, with emails 14, 7, 3, 2 and 1 days before |
 
 Accounts: Life → ma@ayad.family, iDlvr → ma@idlvr.com.au, Rockbuild → ma@rockbuild.co.
-Sync goes from Orbit to Google. Changes you make directly in Google don't come back into Orbit.
+Sync goes both ways: Google events and tasks come into Orbit, and edits, ticks and deletions made in Google come back when the app is open.
 
 ## Part 1: Google Cloud (signed in as ma@idlvr.com.au)
 
